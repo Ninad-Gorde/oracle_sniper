@@ -144,7 +144,7 @@ export SSH_PUBLIC_KEY="$(cat oci_ssh.pub)"
 RUN_MINUTES=100000 python oracle_sniper.py
 ```
 ---
-
+# Automatic OCI capacity monitoring
 ## About the Creator
 
 Built and maintained by **[GhostDevExplains](https://www.youtube.com/@ghostdevexplains)**.
