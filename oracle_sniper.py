@@ -127,8 +127,9 @@ DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
+RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "180"))
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
+MAX_BACKOFF_SECONDS = 900
 
 SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(env("SMTP_PORT", "465"))
@@ -176,6 +177,21 @@ def send_email(subject, body):
 
 def is_capacity_error(err):
     return "capacity" in f"{err.code} {err.message}".lower()
+
+
+def parse_retry_after(headers):
+    """Extract Retry-After seconds from OCI ServiceError headers, if present."""
+    if not headers:
+        return None
+    for key, val in headers.items():
+        if key.lower() == "retry-after":
+            try:
+                seconds = int(float(str(val).strip()))
+                if seconds > 0:
+                    return seconds
+            except (ValueError, TypeError):
+                return None
+    return None
 
 
 def find_existing_instance(compute):
@@ -259,11 +275,16 @@ def public_ip_of(compute, network, instance_id):
 def wait_until_running(compute, instance_id, timeout=600):
     end = time.time() + timeout
     state = None
+    last_logged_state = None
     while time.time() < end:
         state = compute.get_instance(instance_id).data.lifecycle_state
+        if state != last_logged_state:
+            log(f"Instance {instance_id} lifecycle state: {state}")
+            last_logged_state = state
         if state in ("RUNNING", "TERMINATED", "TERMINATING"):
             return state
         time.sleep(10)
+    log(f"Timed out waiting for RUNNING; last lifecycle state: {state}")
     return state
 
 
@@ -277,10 +298,22 @@ def run():
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
-        return
+    existing = find_existing_instance(compute)
+    if existing:
+        mask(existing.id)
+        log(f"Existing instance found ({existing.id}), lifecycle state: {existing.lifecycle_state}")
+        if existing.lifecycle_state == "RUNNING":
+            log("FINAL RESULT: Existing instance is RUNNING.")
+            set_github_output("instance_running", "true")
+            return
+        if existing.lifecycle_state in ("PROVISIONING", "STARTING"):
+            state = wait_until_running(compute, existing.id)
+            if state == "RUNNING":
+                log("FINAL RESULT: Existing instance reached RUNNING.")
+                set_github_output("instance_running", "true")
+                return
+            fail(f"Existing instance did not reach RUNNING (state: {state}).")
+        fail(f"Existing instance in unexpected state: {existing.lifecycle_state}")
 
     ad = pick_availability_domain(identity)
     subnet_id = pick_subnet(network)
@@ -290,6 +323,7 @@ def run():
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
+    rate_limit_streak = 0
     while True:
         attempt += 1
         wait = RETRY_INTERVAL
@@ -297,6 +331,7 @@ def run():
 
         for ocpus, mem in SHAPE_CONFIGS:
             size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+            log(f"#{attempt} Attempting {SHAPE} ({size})...")
             details = oci.core.models.LaunchInstanceDetails(
                 compartment_id=COMPARTMENT,
                 availability_domain=ad,
@@ -317,12 +352,23 @@ def run():
                 inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
+                    rate_limit_streak = 0
                     log(f"#{attempt} {size}: out of capacity")
                     time.sleep(3)
                     continue
                 if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
+                    rate_limit_streak += 1
+                    exp_wait = min(
+                        RETRY_INTERVAL * (2 ** (rate_limit_streak - 1)),
+                        MAX_BACKOFF_SECONDS,
+                    )
+                    retry_after = parse_retry_after(getattr(err, "headers", None))
+                    wait = max(exp_wait, retry_after) if retry_after else exp_wait
+                    ra_note = f" (Retry-After={retry_after}s)" if retry_after else ""
+                    log(
+                        f"#{attempt} rate limited (HTTP 429, streak={rate_limit_streak}) - "
+                        f"backing off for {wait}s{ra_note}"
+                    )
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
@@ -334,22 +380,28 @@ def run():
                             f"Every size was refused with a limit error:\n{err.message}\n\n"
                             "You probably already use your free A1 quota on another instance.",
                         )
-                        set_github_output("done", "true")
-                        return
+                        fail("Service limit exceeded for all configured shapes.")
                     continue
                 raise
 
-            mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
+            rate_limit_streak = 0
+            instance_id = getattr(inst, "id", None) if inst else None
+            if not instance_id:
+                fail("Launch API returned no valid instance ID.")
 
-            ip = public_ip_of(compute, network, inst.id)
+            mask(instance_id)
+            log(f"#{attempt} Launch accepted with {size}. Instance ID: {instance_id}. Polling lifecycle state...")
+            state = wait_until_running(compute, instance_id)
+            if state in ("TERMINATED", "TERMINATING"):
+                log(f"Instance {instance_id} went to {state} (capacity reclaimed). Retrying.")
+                continue
+            if state != "RUNNING":
+                fail(f"Instance {instance_id} did not reach RUNNING (final state: {state}).")
+
+            ip = public_ip_of(compute, network, instance_id)
             mask(ip)
             ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
+            log(f"FINAL RESULT: SUCCESS - instance {instance_id} is RUNNING. Details sent by email (not logged).")
             send_email(
                 "OCI instance created",
                 f"Your Oracle Cloud instance is ready.\n\n"
@@ -358,17 +410,16 @@ def run():
                 f"Region:    {OCI_CONFIG['region']}\n"
                 f"State:     {state}\n"
                 f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
+                f"OCID:      {instance_id}\n\n"
                 f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
                 f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
                 f"The GitHub workflow will now disable itself.\n",
             )
-            set_github_output("done", "true")
+            set_github_output("instance_running", "true")
             return
 
         if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-            return
+            fail(f"FINAL RESULT: No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
         time.sleep(wait)
 
 
